@@ -1,3 +1,4 @@
+import {activeAlertText,resolvedQaOpen,type LiveAlert} from './state'
 import {
   InstanceBase,
   InstanceStatus,
@@ -13,7 +14,65 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
   private socket: CueProxSocket | null = null
   private rooms: Array<{ id: number; label: string }> = []
   private savedConfig: ModuleConfig = { host: 'https://app.cueprox.com', token: '', roomId: 0 }
+  private refreshSequence=0
   private timerInterval: ReturnType<typeof setInterval> | null = null
+  private noticeChoices: Array<{ id: number; label: string }> = []
+  private liveNoticeIds = new Set<number>()
+  private noticeTimer: ReturnType<typeof setInterval> | null = null
+  private pulseStep = 0
+
+  private stopNoticePulse(): void {
+    if (this.noticeTimer) clearInterval(this.noticeTimer)
+    this.noticeTimer = null
+    this.pulseStep = 0
+    this.liveNoticeIds.clear()
+  }
+
+  private syncNoticePulse(): void {
+    const ids = new Set(this.moduleState.liveAlerts.map(a => Number(a.id)))
+    this.liveNoticeIds = new Set(this.noticeChoices.filter(n => ids.has(n.id)).map(n => n.id))
+    if (!this.liveNoticeIds.size) {
+      this.stopNoticePulse()
+    } else if (!this.noticeTimer) {
+      // One shared 2.4 second cosine cycle, with no background work while idle.
+      this.noticeTimer = setInterval(() => {
+        this.pulseStep = (this.pulseStep + 1) % 30
+        this.checkFeedbacks('notice_pulse')
+      }, 80)
+    }
+    this.checkFeedbacks('notice_pulse')
+  }
+
+  private faultIds = new Set<number>()
+  private faultTimer: ReturnType<typeof setInterval> | null = null
+  private faultPhase = false
+
+  private isFaultName(text: string): boolean {
+    return /^Storing (Audio - Zaal|Livestream - Audio|Video|Licht)$/i.test(text.trim())
+  }
+
+  private stopFaultBlink(): void {
+    if (this.faultTimer) clearInterval(this.faultTimer)
+    this.faultTimer = null
+    this.faultPhase = false
+  }
+
+  private syncAlertFeedbacks(): void {
+    this.syncNoticePulse()
+    const active = this.moduleState.liveAlerts.some(a =>
+      this.faultIds.has(a.id) || this.isFaultName(a.text ?? ''))
+    if (active && !this.faultTimer) {
+      this.faultPhase = true
+      this.faultTimer = setInterval(() => {
+        this.faultPhase = !this.faultPhase
+        this.checkFeedbacks('fault_blink')
+      }, 500)
+    } else if (!active) {
+      this.stopFaultBlink()
+    }
+    this.checkFeedbacks('fault_blink')
+  }
+
   private moduleState = {
     sessionActive:      false,
     activeCueId:        null as number | null,
@@ -26,6 +85,7 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
     timerIsRunning:     false,
     qaOpen:             false,
     alertText:          '',
+    liveAlerts:[] as LiveAlert[],
     broadcastStreaming:  false,
     broadcastRecording:  false,
   }
@@ -43,6 +103,8 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
   }
 
   async destroy(): Promise<void> {
+    this.stopFaultBlink()
+    this.stopNoticePulse()
     this.stopTimerTicker()
     this.socket?.disconnect()
     this.socket = null
@@ -65,6 +127,7 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
       { variableId: 'current_cue_type',    name: 'Current cue type slug' },
       { variableId: 'next_cue_name',       name: 'Next cue name' },
       { variableId: 'next_cue_number',     name: 'Next cue number (position)' },
+      { variableId: 'next_cue_type',       name: 'Next cue type slug' },
       { variableId: 'cue_time_elapsed',    name: 'Cue time elapsed (mm:ss)' },
       { variableId: 'cue_time_remaining',  name: 'Cue time remaining (mm:ss)' },
       { variableId: 'active_alert_text',   name: 'Active alert text' },
@@ -79,6 +142,7 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
       current_cue_type:    '',
       next_cue_name:       '',
       next_cue_number:     '',
+      next_cue_type:       '',
       cue_time_elapsed:    '00:00',
       cue_time_remaining:  '--:--',
       active_alert_text:   '',
@@ -106,6 +170,31 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
         defaultStyle: { bgcolor: 0xf59e0b, color: 0xffffff },
         options: [],
         callback: () => this.moduleState.qaOpen,
+      },
+      notice_pulse: {
+        type: 'advanced',
+        name: 'Notice live - slow pulse',
+        description: 'Fade the selected live notice between gold and pale yellow.',
+        options: [{
+          type: 'dropdown', id: 'notice_id', label: 'Notice',
+          choices: this.noticeChoices.length ? this.noticeChoices : [{ id: 0, label: 'No notices available' }],
+          default: this.noticeChoices[0]?.id ?? 0,
+        }],
+        callback: ({ options }) => {
+          if (!this.liveNoticeIds.has(Number(options.notice_id))) return {}
+          const t = (1 - Math.cos(this.pulseStep * Math.PI / 15)) / 2
+          const green = Math.round(162 + 81 * t)
+          const blue = Math.round(42 + 150 * t)
+          return { bgcolor: 0xff0000 | (green << 8) | blue, color: 0x211b0f }
+        },
+      },
+      fault_blink: {
+        type: 'boolean',
+        name: 'Storing live - blink red',
+        description: 'Blink for the four Grote zaal fault alerts, excluding solo notices.',
+        defaultStyle: { bgcolor: 0xff001e, color: 0xffffff },
+        options: [],
+        callback: () => this.faultPhase,
       },
       alert_is_live: {
         type: 'boolean',
@@ -137,22 +226,27 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
     this.moduleState.currentCueTitle    = state.cue.current?.title ?? ''
     this.moduleState.currentCueDurationMs = state.cue.current?.duration_ms ?? 0
     this.moduleState.nextCueTitle       = state.cue.next?.title ?? ''
-    this.moduleState.qaOpen             = state.qa?.qa_open_override === 1
+    this.moduleState.liveAlerts=state.live_alerts??[]
+    this.moduleState.alertText=activeAlertText(this.moduleState.liveAlerts)
+    this.moduleState.qaOpen             = resolvedQaOpen(state.qa)
     this.moduleState.broadcastStreaming  = state.broadcast?.streaming ?? false
     this.moduleState.broadcastRecording  = state.broadcast?.recording ?? false
 
     this.setVariableValues({
+      active_alert_text:this.moduleState.alertText,
       current_cue_name:    this.moduleState.currentCueTitle,
       current_cue_number:  state.cue.current?.position != null ? String(state.cue.current.position) : '',
       current_cue_type:    state.cue.current?.type_slug ?? '',
       next_cue_name:       this.moduleState.nextCueTitle,
       next_cue_number:     state.cue.next?.position != null ? String(state.cue.next.position) : '',
+      next_cue_type:       state.cue.next?.type_slug ?? '',
       session_active:      this.moduleState.sessionActive     ? 'yes'  : 'no',
       qa_open:             this.moduleState.qaOpen            ? 'open' : 'closed',
       broadcast_streaming: this.moduleState.broadcastStreaming ? 'yes' : 'no',
       broadcast_recording: this.moduleState.broadcastRecording ? 'yes' : 'no',
     })
-    this.checkFeedbacks('session_active', 'qa_is_open', 'broadcast_streaming')
+    this.checkFeedbacks('session_active', 'qa_is_open', 'broadcast_streaming','alert_is_live')
+    this.syncAlertFeedbacks()
 
     if (this.moduleState.sessionActive && this.moduleState.timerIsRunning) {
       this.startTimerTicker()
@@ -165,8 +259,10 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
   private async refreshFromRoomState(): Promise<void> {
     if (!this.api || !(this.savedConfig.roomId > 0)) return
     try {
-      const state = await this.api.getRoomState(this.savedConfig.roomId)
-      this.applyRoomState(state)
+      const sequence=++this.refreshSequence
+      const api=this.api,roomId=this.savedConfig.roomId
+      const state=await api.getRoomState(roomId)
+      if(sequence===this.refreshSequence && api===this.api && roomId===this.savedConfig.roomId)this.applyRoomState(state)
     } catch (err) {
       this.log('warn', `Failed to refresh room state: ${err instanceof Error ? err.message : String(err)}`)
     }
@@ -232,13 +328,17 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
         this.log('warn', `Could not fetch shows for dropdown: ${showsResult.reason instanceof Error ? showsResult.reason.message : String(showsResult.reason)}`)
       }
       if (alertsResult.status === 'fulfilled') {
+        this.noticeChoices = alertsResult.value
+          .filter(a => a.type?.toLowerCase() === 'notice' || /^Solo - /i.test(a.text))
+          .map(a => ({ id: Number(a.id), label: a.text }))
+        this.faultIds = new Set(alertsResult.value.filter(a => this.isFaultName(a.text)).map(a => a.id))
         alertChoices = alertsResult.value.map((a) => ({ id: a.id, label: a.text }))
       } else {
         this.log('warn', `Could not fetch alerts for dropdown: ${alertsResult.reason instanceof Error ? alertsResult.reason.message : String(alertsResult.reason)}`)
       }
     }
     if (showChoices.length === 0) {
-      showChoices = [{ id: 0, label: '(no active event — start an event first)' }]
+      showChoices = [{ id: 0, label: '(no shows found — create a show with cues)' }]
     }
     if (alertChoices.length === 0) {
       alertChoices = [{ id: 0, label: 'No alerts found — re-open config to refresh' }]
@@ -446,6 +546,11 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
   // ── Connection ─────────────────────────────────────────────────────────────
 
   private async setupConnection(): Promise<void> {
+    this.stopFaultBlink()
+    this.stopNoticePulse()
+    this.noticeChoices = []
+    this.faultIds.clear()
+    this.moduleState.liveAlerts = []
     // Disconnect any existing socket before rebuilding clients.
     if (this.socket) {
       this.socket.disconnect()
@@ -496,8 +601,8 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
 
     // Step 3 — Register variables, feedbacks, and actions
     this.initVariables()
-    this.initFeedbacks()
     await this.initActions()
+    this.initFeedbacks()
 
     // Step 4 — Seed variables from REST state snapshot (needs roomId)
     if (roomId > 0) {
@@ -521,6 +626,8 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
       })
       socket.on('disconnected', ({ reason }: { reason: string }) => {
         this.stopTimerTicker()
+        this.moduleState.liveAlerts = []
+        this.syncAlertFeedbacks()
         this.updateStatus(InstanceStatus.Disconnected, `Disconnected: ${reason}`)
       })
       socket.on('reconnecting', () => {
@@ -538,6 +645,7 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
 
       // ── Real-time state updates (M3) ────────────────────────────────────────
       socket.on('session_state', (payload: LiveSessionState) => {
+        this.refreshSequence++
         const prevCueId = this.moduleState.activeCueId
         this.moduleState.sessionActive      = payload.sessionId !== null
         this.moduleState.activeCueId        = payload.activeCueId ?? null
@@ -546,7 +654,11 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
         this.moduleState.timerPauseOffsetMs = payload.timerPauseOffsetMs ?? 0
         this.moduleState.timerIsRunning     = payload.isRunning ?? false
 
-        this.setVariableValues({ session_active: this.moduleState.sessionActive ? 'yes' : 'no' })
+        this.moduleState.liveAlerts=payload.liveAlerts??[]
+        this.moduleState.alertText=activeAlertText(this.moduleState.liveAlerts)
+        this.setVariableValues({session_active:this.moduleState.sessionActive?'yes':'no',active_alert_text:this.moduleState.alertText})
+        this.checkFeedbacks('alert_is_live')
+        this.syncAlertFeedbacks()
         this.checkFeedbacks('session_active')
 
         if (this.moduleState.sessionActive && this.moduleState.timerIsRunning) {
@@ -563,16 +675,29 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
         }
       })
 
-      socket.on('director_alert', (payload: LiveAlertPayload) => {
-        this.moduleState.alertText = payload?.text ?? ''
-        this.setVariableValues({ active_alert_text: this.moduleState.alertText })
-        this.checkFeedbacks('alert_is_live')
+      socket.on('director_alert',(payload:LiveAlertPayload)=>{
+        if(payload.id===null)return
+        this.moduleState.liveAlerts=[...this.moduleState.liveAlerts.filter(alert=>alert.id!==payload.id),{id:payload.id,text:payload.text}]
+        this.moduleState.alertText=activeAlertText(this.moduleState.liveAlerts)
+        this.setVariableValues({active_alert_text:this.moduleState.alertText});this.checkFeedbacks('alert_is_live')
+        this.syncAlertFeedbacks()
       })
-
-      socket.on('alert_cleared', () => {
-        this.moduleState.alertText = ''
-        this.setVariableValues({ active_alert_text: '' })
-        this.checkFeedbacks('alert_is_live')
+      socket.on('alert_cleared',(payload:{alertId?:number|null})=>{
+        this.moduleState.liveAlerts=payload?.alertId==null?[]:this.moduleState.liveAlerts.filter(alert=>alert.id!==payload.alertId)
+        this.moduleState.alertText=activeAlertText(this.moduleState.liveAlerts)
+        this.setVariableValues({active_alert_text:this.moduleState.alertText});this.checkFeedbacks('alert_is_live')
+        this.syncAlertFeedbacks()
+      })
+      socket.on('broadcast_state',(payload:{streaming:boolean;recording:boolean})=>{
+        this.moduleState.broadcastStreaming=payload.streaming;this.moduleState.broadcastRecording=payload.recording
+        this.setVariableValues({broadcast_streaming:payload.streaming?'yes':'no',broadcast_recording:payload.recording?'yes':'no'})
+        this.checkFeedbacks('broadcast_streaming')
+      })
+      socket.on('event_cleared',()=>{
+        this.moduleState.liveAlerts=[];this.moduleState.alertText=''
+        this.setVariableValues({active_alert_text:''});this.checkFeedbacks('alert_is_live')
+        this.syncAlertFeedbacks()
+        void this.refreshFromRoomState()
       })
 
       socket.on('qa_updated', () => {
