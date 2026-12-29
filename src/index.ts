@@ -75,6 +75,11 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
 
   private moduleState = {
     sessionActive:      false,
+    sessionId: null as number | null,
+    cueTimeAdjustmentMs: 0,
+    currentCueTimerMode: 'duration',
+    targetDeadlineMs: null as number | null,
+    currentCueDetailsId: null as number | null,
     activeCueId:        null as number | null,
     currentCueTitle:    '',
     currentCueDurationMs: 0,
@@ -218,6 +223,11 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
   private applyRoomState(state: ApiRoomState): void {
     const s = state.session
     this.moduleState.sessionActive      = s !== null
+    this.moduleState.sessionId = s?.session_id ?? null
+    this.moduleState.cueTimeAdjustmentMs = s?.cue_time_adjustment_ms ?? 0
+    this.moduleState.currentCueTimerMode = state.cue.current?.timer_mode ?? 'duration'
+    this.moduleState.targetDeadlineMs = state.cue.current?.target_deadline_ms ?? null
+    this.moduleState.currentCueDetailsId = state.cue.current?.id ?? null
     this.moduleState.activeCueId        = s?.active_cue_id ?? null
     this.moduleState.timerStartedAt     = s?.timer_started_at ?? null
     this.moduleState.timerPausedAt      = s?.timer_paused_at ?? null
@@ -248,11 +258,11 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
     this.checkFeedbacks('session_active', 'qa_is_open', 'broadcast_streaming','alert_is_live')
     this.syncAlertFeedbacks()
 
+    this.updateTimerVariables()
     if (this.moduleState.sessionActive && this.moduleState.timerIsRunning) {
       this.startTimerTicker()
     } else {
       this.stopTimerTicker()
-      this.updateTimerVariables()
     }
   }
 
@@ -283,17 +293,19 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
   }
 
   private updateTimerVariables(): void {
-    const { sessionActive, timerStartedAt, currentCueDurationMs } = this.moduleState
+    const { sessionActive, timerStartedAt, currentCueDurationMs, cueTimeAdjustmentMs, currentCueTimerMode, targetDeadlineMs, timerPausedAt } = this.moduleState
     if (!sessionActive || timerStartedAt === null) {
       this.setVariableValues({ cue_time_elapsed: '00:00', cue_time_remaining: '--:--' })
       return
     }
     const elapsed = this.computeElapsedMs()
+    const remaining = currentCueTimerMode === 'target_time'
+      ? (targetDeadlineMs === null ? null : targetDeadlineMs + cueTimeAdjustmentMs - (timerPausedAt ?? Date.now()))
+      : currentCueTimerMode === 'duration' && currentCueDurationMs > 0
+        ? currentCueDurationMs + cueTimeAdjustmentMs - elapsed : null
     this.setVariableValues({
-      cue_time_elapsed:   this.formatMmSs(elapsed),
-      cue_time_remaining: currentCueDurationMs > 0
-        ? this.formatMmSs(Math.max(0, currentCueDurationMs - elapsed))
-        : '--:--',
+      cue_time_elapsed: this.formatMmSs(elapsed),
+      cue_time_remaining: remaining === null ? '--:--' : this.formatMmSs(remaining),
     })
   }
 
@@ -370,7 +382,26 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
       }
     }
 
+    const countdownActions = Object.fromEntries([
+      ['cue_time_minus_10', 'Countdown: -10 seconds', -10000],
+      ['cue_time_minus_60', 'Countdown: -1 minute', -60000],
+      ['cue_time_plus_10', 'Countdown: +10 seconds', 10000],
+      ['cue_time_plus_60', 'Countdown: +1 minute', 60000],
+    ].map(([id, name, delta]) => [String(id), {
+      name: String(name), options: [],
+      callback: async () => {
+        if (!guard()) return
+        const { sessionId, activeCueId, timerStartedAt } = this.moduleState
+        if (!sessionId || !activeCueId || !timerStartedAt) {
+          this.log('warn', 'No active countdown')
+          return
+        }
+        await run(String(id), () => this.api!.adjustCueTime(this.savedConfig.roomId, Number(delta), {sessionId, activeCueId, timerStartedAt}))
+      },
+    }]))
+
     this.setActionDefinitions({
+      ...countdownActions,
       cue_next: {
         name: 'Next cue',
         options: [],
@@ -647,7 +678,10 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
       socket.on('session_state', (payload: LiveSessionState) => {
         this.refreshSequence++
         const prevCueId = this.moduleState.activeCueId
+        const prevTimerStartedAt = this.moduleState.timerStartedAt
         this.moduleState.sessionActive      = payload.sessionId !== null
+        this.moduleState.sessionId = payload.sessionId ?? null
+        this.moduleState.cueTimeAdjustmentMs = payload.cueTimeAdjustmentMs ?? 0
         this.moduleState.activeCueId        = payload.activeCueId ?? null
         this.moduleState.timerStartedAt     = payload.timerStartedAt ?? null
         this.moduleState.timerPausedAt      = payload.timerPausedAt ?? null
@@ -665,10 +699,11 @@ class ModuleInstance extends InstanceBase<ModuleConfig> {
           this.startTimerTicker()
         } else {
           this.stopTimerTicker()
-          this.updateTimerVariables()
         }
 
-        if (payload.activeCueId !== prevCueId) {
+        this.updateTimerVariables()
+        if (payload.activeCueId !== prevCueId || payload.timerStartedAt !== prevTimerStartedAt ||
+            payload.activeCueId !== this.moduleState.currentCueDetailsId) {
           this.refreshFromRoomState().catch((err) =>
             this.log('warn', `Cue-change state refresh failed: ${err instanceof Error ? err.message : String(err)}`),
           )

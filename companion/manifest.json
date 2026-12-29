@@ -5,7 +5,7 @@
   "manufacturer": "Willem van der Sluijs",
   "products": ["CueProX"],
   "category": "Production",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Control CueProX shows, cues, alerts and Q&A from Companion. Forwards broadcast software state (OBS / vMix / etc.) into CueProX.",
   "keywords": ["cueprox", "cues", "show", "rundown", "live production", "church", "theater"],
   "author": "Willem van der Sluijs",

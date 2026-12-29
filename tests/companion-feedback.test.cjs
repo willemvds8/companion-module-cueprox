@@ -5,12 +5,13 @@ const vm = require('node:vm')
 
 // Load the compiled entrypoint without starting Companion IPC or connecting to a room.
 function fixture(interval = 500) {
-  let Instance, feedbacks, tick
+  let Instance, feedbacks, tick, actions
   const values = {}
   const base = {
     InstanceBase: class {
       setVariableValues(update) { Object.assign(values, update) }
       setFeedbackDefinitions(definitions) { feedbacks = definitions }
+      setActionDefinitions(definitions) { actions = definitions }
       checkFeedbacks() {}
       log() {}
     },
@@ -31,7 +32,7 @@ function fixture(interval = 500) {
   const instance = new Instance()
   instance.initFeedbacks()
   return {
-    instance, values,
+    instance, values, getActions: () => actions,
     update(alerts, next = null) {
       instance.applyRoomState({
         session: null, cue: { current: { type_slug: 'speaker' }, next },
@@ -104,4 +105,31 @@ test('notice pulse follows individual IDs, fades smoothly and stops when cleared
   f.update([])
   assert.equal(f.timer(), undefined)
   assert.equal(color(2), undefined)
+})
+
+test('four countdown actions send exact deltas with the active playback identity', async () => {
+  const f = fixture()
+  const calls = []
+  f.instance.savedConfig.roomId = 7
+  f.instance.api = {
+    getShows: async () => [], getAlerts: async () => [],
+    adjustCueTime: async (room, delta, expected) => calls.push({ room, delta, expected: {...expected} }),
+  }
+  await f.instance.initActions()
+  const a = f.getActions()
+  const controls = ['cue_time_minus_10','cue_time_minus_60','cue_time_plus_10','cue_time_plus_60']
+  await a[controls[0]].callback()
+  assert.equal(calls.length, 0)
+  f.instance.applyRoomState({session: {session_id: 8, active_cue_id: 12, timer_started_at: 1000,
+    timer_paused_at: 11000, timer_pause_offset_ms: 0, cue_time_adjustment_ms: 60000, is_running: false},
+    cue: {current: {id: 12, duration_ms: 120000, timer_mode: 'duration'}, next: null}, qa: {status: 'closed'}})
+  assert.equal(f.values.cue_time_remaining, '02:50')
+  for(const id of controls) await a[id].callback()
+  assert.deepEqual(calls.map(c=>c.delta), [-10000,-60000,10000,60000])
+  for(const call of calls) {
+    assert.equal(call.room,7)
+    assert.equal(call.expected.sessionId,8)
+    assert.equal(call.expected.activeCueId,12)
+    assert.equal(call.expected.timerStartedAt,1000)
+  }
 })

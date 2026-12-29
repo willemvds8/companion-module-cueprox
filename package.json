@@ -1,6 +1,6 @@
 {
   "name": "companion-module-cueprox",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Bitfocus Companion module for CueProX \u2014 control shows, cues, alerts and Q&A",
   "main": "dist/index.js",
   "scripts": {

@@ -12,6 +12,7 @@ export interface LiveSessionState {
   timerStartedAt: number | null
   timerPausedAt: number | null
   timerPauseOffsetMs: number
+  cueTimeAdjustmentMs?: number
   isRunning: boolean
   sessionStartedAtMs: number | null
   liveAlertIds: number[]

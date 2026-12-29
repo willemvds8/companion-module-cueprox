@@ -8,7 +8,7 @@ CueProX is a real-time live show control platform for churches, theaters, confer
 
 ## Features
 
-- **11 actions** — session start/end/pause/resume, cue next/previous, alert push/clear, Q&A open/close, broadcast state forwarding
+- **15 actions** — session start/end/pause/resume, cue next/previous, alert push/clear, Q&A open/close, broadcast state forwarding
 - **12 variables** — active cue name, position and type, next cue, live timer (elapsed + remaining), active alert text, Q&A state, session state, broadcast streaming/recording
 - **4 feedbacks** — session active, Q&A open, alert live, broadcast streaming (button background color changes)
 - **Broadcast forwarding** — push streaming/recording/scene state from OBS, vMix, ATEM or any Companion-integrated tool into CueProX
@@ -41,6 +41,10 @@ Then in Companion:
 2. Click **Rescan modules** (or restart Companion)
 3. **Connections → Add connection** → search "CueProX"
 
+## Updating an existing manual installation
+
+Export a Companion configuration backup, then stop Companion. Open a terminal in the existing module folder and run `git pull --ff-only origin main`, `npm ci`, and `npm run build`. Restart Companion and rescan developer modules if needed. Keep the existing connection; it retains its token, room and button assignments. Add the four Countdown actions to buttons. A CueProX server with the countdown API update is required.
+
 ## Configuration
 
 | Field      | Description |
@@ -63,6 +67,10 @@ Then in Companion:
 |---|---|---|
 | `cue_next` | Next cue | — |
 | `cue_previous` | Previous cue | — |
+| `cue_time_minus_10` | Countdown: -10 seconds | — |
+| `cue_time_minus_60` | Countdown: -1 minute | — |
+| `cue_time_plus_10` | Countdown: +10 seconds | — |
+| `cue_time_plus_60` | Countdown: +1 minute | — |
 | `session_start` | Start session | Show (dropdown) |
 | `session_end` | End session | — |
 | `session_pause` | Pause session | — |

@@ -24,6 +24,8 @@ export interface RoomStateCue {
   id: number
   title: string
   duration_ms: number
+  timer_mode?: string
+  target_deadline_ms?: number | null
   position: number
   type_slug: string | null
   show_id: number | null
@@ -40,6 +42,7 @@ export interface ApiRoomState {
     timer_started_at: number | null
     timer_paused_at: number | null
     timer_pause_offset_ms: number
+    cue_time_adjustment_ms?: number
     is_running: boolean
   } | null
   cue: { current: RoomStateCue | null; next: RoomStateCue | null }
@@ -107,9 +110,9 @@ export class CueProxApi {
       let code = 'UNKNOWN'
       let message = res.statusText
       try {
-        const body = (await res.json()) as { code?: string; error?: string; message?: string }
-        code    = body.code    ?? code
-        message = body.error   ?? body.message ?? message
+        const body = (await res.json()) as { code?: string; error?: string | { code: string; message: string }; message?: string }
+        code = (typeof body.error === 'object' ? body.error.code : body.code) ?? code
+        message = (typeof body.error === 'object' ? body.error.message : body.error) ?? body.message ?? message
       } catch {
         // body was not JSON — keep statusText
       }
@@ -134,6 +137,12 @@ export class CueProxApi {
 
   async nextCue(roomId: number): Promise<{ ok: true }> {
     return this.request(`/api/v1/rooms/${roomId}/cues/next`, { method: 'POST', body: '{}' })
+  }
+
+  async adjustCueTime(roomId: number, deltaMs: number, expected: { sessionId: number; activeCueId: number; timerStartedAt: number }): Promise<{ ok: true }> {
+    return this.request(`/api/v1/rooms/${roomId}/cues/adjust-time`, {
+      method: 'POST', body: JSON.stringify({ delta_ms: deltaMs, expected }),
+    })
   }
 
   async previousCue(roomId: number): Promise<{ ok: true }> {
